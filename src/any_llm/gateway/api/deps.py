@@ -7,12 +7,43 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from any_llm.gateway.auth.models import hash_key
-from any_llm.gateway.core.config import API_KEY_HEADER, GatewayConfig
+from any_llm.gateway.core.config import API_KEY_HEADER, LEGACY_API_KEY_HEADER, GatewayConfig
 from any_llm.gateway.core.database import get_db
 from any_llm.gateway.metrics import record_auth_failure
 from any_llm.gateway.models.entities import APIKey
+from any_llm.logging import logger
 
 _config: GatewayConfig | None = None
+
+# RFC 6750 Bearer scheme prefix, including the mandatory trailing space.
+_BEARER_PREFIX = "Bearer "
+
+# Headers we accept for bearer-format credentials, in order of precedence. Authentication
+# uses the first header present in the request; any later entries are ignored, so a client
+# that has migrated to the canonical header is never silently overridden by a stale legacy
+# header that a proxy or SDK may have left behind.
+_BEARER_HEADERS: tuple[str, ...] = (
+    API_KEY_HEADER,
+    LEGACY_API_KEY_HEADER,
+    "Authorization",
+)
+
+# Headers whose use should emit a deprecation warning and response-level Sunset signal.
+_DEPRECATED_BEARER_HEADERS: frozenset[str] = frozenset({LEGACY_API_KEY_HEADER})
+
+# Attribute on ``request.state`` that flags authentication via the deprecated legacy header.
+# Defined once here so callers never repeat the attribute name as a string literal.
+_LEGACY_HEADER_STATE_ATTR = "legacy_api_key_header_used"
+
+
+def flag_legacy_header(request: Request) -> None:
+    """Flag on the request state that a deprecated credential header supplied the token."""
+    setattr(request.state, _LEGACY_HEADER_STATE_ATTR, True)
+
+
+def has_legacy_header(request: Request) -> bool:
+    """Report whether the request authenticated via a deprecated credential header."""
+    return bool(getattr(request.state, _LEGACY_HEADER_STATE_ATTR, False))
 
 
 def set_config(config: GatewayConfig) -> None:
@@ -36,26 +67,37 @@ def reset_config() -> None:
 
 
 def _extract_bearer_token(request: Request, config: GatewayConfig) -> str:
-    """Extract and validate Bearer token from request header.
+    """Extract and validate the gateway credential from request headers.
 
-    Checks X-AnyLLM-Key first, then falls back to standard Authorization header
-    for OpenAI client compatibility, then falls back to x-api-key header
-    for Anthropic client compatibility.
+    Headers are consulted in the order defined by ``_BEARER_HEADERS`` (canonical
+    ``AnyLLM-Key`` first, legacy ``X-AnyLLM-Key`` second, ``Authorization`` last),
+    followed by ``x-api-key`` as an Anthropic-compatible fallback that carries the
+    raw key without a ``Bearer`` prefix.
+
+    When the legacy header supplies the credential, a deprecation warning is
+    logged and the request state is flagged via :func:`flag_legacy_header`
+    so response middleware can emit the corresponding ``Deprecation``/``Sunset`` headers.
     """
-    auth_header = request.headers.get(API_KEY_HEADER) or request.headers.get("Authorization")
-
-    if auth_header:
-        if not auth_header.startswith("Bearer "):
+    for header_name in _BEARER_HEADERS:
+        value = request.headers.get(header_name)
+        if not value:
+            continue
+        if header_name in _DEPRECATED_BEARER_HEADERS:
+            flag_legacy_header(request)
+            logger.warning(
+                "Request authenticated with deprecated %s header; migrate clients to %s.",
+                header_name,
+                API_KEY_HEADER,
+            )
+        if not value.startswith(_BEARER_PREFIX):
             record_auth_failure("invalid_format")
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid header format. Expected 'Bearer <token>'",
+                detail=f"Invalid header format. Expected '{_BEARER_PREFIX}<token>'",
             )
-        return auth_header[7:]
+        return value[len(_BEARER_PREFIX) :]
 
-    # Fallback: x-api-key header (Anthropic client compatibility, no Bearer prefix)
-    api_key = request.headers.get("x-api-key")
-    if api_key:
+    if api_key := request.headers.get("x-api-key"):
         return api_key
 
     record_auth_failure("missing_credentials")
@@ -118,7 +160,7 @@ async def verify_api_key(
     db: Annotated[Session, Depends(get_db)],
     config: Annotated[GatewayConfig, Depends(get_config)],
 ) -> APIKey:
-    """Verify API key from X-AnyLLM-Key header.
+    """Verify API key from the gateway's authentication headers.
 
     Args:
         request: FastAPI request object
@@ -140,7 +182,7 @@ async def verify_master_key(
     request: Request,
     config: Annotated[GatewayConfig, Depends(get_config)],
 ) -> None:
-    """Verify master key from X-AnyLLM-Key header.
+    """Verify master key from the gateway's authentication headers.
 
     Args:
         request: FastAPI request object
@@ -170,7 +212,7 @@ async def verify_api_key_or_master_key(
     db: Annotated[Session, Depends(get_db)],
     config: Annotated[GatewayConfig, Depends(get_config)],
 ) -> tuple[APIKey | None, bool]:
-    """Verify either API key or master key from X-AnyLLM-Key header.
+    """Verify either API key or master key from the gateway's authentication headers.
 
     Args:
         request: FastAPI request object
